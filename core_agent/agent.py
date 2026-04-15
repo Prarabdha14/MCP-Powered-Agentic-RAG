@@ -1,10 +1,13 @@
 from langchain_mistralai import ChatMistralAI
 from langchain_core.messages import SystemMessage, HumanMessage
 from loguru import logger
-import os
+from config import config
 
-llm = ChatMistralAI(model="mistral-large-latest", temperature=0)
-
+llm = ChatMistralAI(
+    model=config.mistral_model, 
+    api_key=config.mistral_api_key, 
+    temperature=0
+)
 def generate_rag_answer(query: str, sources: list, system_prompt: str) -> str:
     """Uses the LLM to generate an answer based purely on the provided sources."""
     logger.info("Formatting context for the Mistral LLM...")

@@ -1,13 +1,11 @@
 from typing import TypedDict, List, Annotated
 import operator
+import asyncio
 from loguru import logger
 from langgraph.graph import StateGraph, END
 from api.schemas import SourceAttribution
-from mcp.servers.web_search.service import WebSearchService
-from mcp.servers.vector_search.service import VectorSearchService
+from mcp_app.client import mcp_manager 
 
-web_search_client = WebSearchService(max_results=3)
-vector_db_client = VectorSearchService(n_results=2)
 
 class RagState(TypedDict):
     """The graph state holding data as it flows through our orchestration."""
@@ -17,14 +15,21 @@ class RagState(TypedDict):
     web_fallback_triggered: bool
 
 async def node_vector_search(state: RagState):
-    """Hits the local vector database first."""
+    """Hits the MCP Vector Search server."""
     query = state.get("query", "")
-    logger.info(f"--> NODE: Vector Search (query: {query})")
+    logger.info(f"--> NODE: MCP Vector Search (query: {query})")
     
-    real_sources = vector_db_client.search(query)
-    
-    if real_sources:
-        logger.success(f"Found {len(real_sources)} internal documents matching query!")
+    try:
+        real_sources = await mcp_manager.call_tool(
+            server_type="vector", 
+            tool_name="vector_search", 
+            arguments={"query": query}
+        )
+        if real_sources:
+            logger.success(f"Found {len(real_sources)} internal documents via MCP!")
+    except Exception as e:
+        logger.error(f"MCP Vector search failed: {e}")
+        real_sources = []
         
     return {"sources": real_sources}
 
@@ -33,32 +38,34 @@ async def node_evaluate_confidence(state: RagState):
     """Decides if the vector search found enough information."""
     logger.info("--> NODE: Evaluate Confidence")
     
-    # If the vector DB found at least 1 document, we DO NOT need the web!
     sources_found = len(state.get("sources", []))
-    
     if sources_found > 0:
         logger.info(f"Confidence HIGH. Found {sources_found} internal documents.")
         return {"web_fallback_triggered": False}
     else:
-        logger.warning("Confidence LOW. Triggering Web Search Fallback.")
+        logger.warning("Confidence LOW. Triggering MCP Web Search Fallback.")
         return {"web_fallback_triggered": True}
 
 async def node_web_search(state: RagState):
-    """Hits the live internet using our web_search service."""
-    logger.info("--> NODE: Web Search Fallback Triggered")
+    """Hits the Wikipedia MCP server as a fallback."""
+    logger.info("--> NODE: MCP Web Search Fallback")
     
     query = state.get("query", "")
     try:
-        real_sources = web_search_client.search(query)
-        logger.success(f"Found {len(real_sources)} sources from live web search!")
+        real_sources = await mcp_manager.call_tool(
+            server_type="web", 
+            tool_name="web_search", 
+            arguments={"query": query}
+        )
+        logger.success(f"Found {len(real_sources)} sources via Wikipedia MCP!")
     except Exception as e:
-        logger.error(f"Web search failed in graph orchestration: {e}")
+        logger.error(f"MCP Web search failed: {e}")
         real_sources = []
     
     return {"sources": real_sources}
 
 async def node_generate_answer(state: RagState):
-    """Passes the collected sources to the LLM to write the final answer."""
+    """Passes the collected sources to the LLM."""
     logger.info("--> NODE: Generate LLM Answer")
     
     query = state.get("query", "")
@@ -76,15 +83,10 @@ async def node_generate_answer(state: RagState):
     return {"answer": real_answer}
 
 def route_after_evaluation(state: RagState) -> str:
-    """Decides the next node based on the confidence evaluation."""
-    logger.info("--> ROUTER: Deciding next step...")
-    
     if state.get("web_fallback_triggered", False):
-        logger.warning("Confidence is low OR no data found! Routing to Web Search.")
         return "web_search"
-    
-    logger.success("Vector data was sufficient! Bypassing web search.")
     return "generate_answer"
+
 graph_builder = StateGraph(RagState)
 
 graph_builder.add_node("vector_search", node_vector_search)
